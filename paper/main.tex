@@ -1,0 +1,245 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Policy-Coupled Campus Placement Automation: Evaluating Dual-Mode Semantic Resume Scoring, Alumni-Grounded RAG, and Imbalance-Aware Risk Modeling}
+
+\author{
+\IEEEauthorblockN{Kaushal Prakash, Jayantilal Mali, Aditya Raj, and Ibaadur Rahman}
+\IEEEauthorblockA{Guided by Padma M T, Assistant Professor\\
+Department of Information Science and Engineering, The National Institute of Engineering, Mysuru, India}
+}
+
+\maketitle
+
+\begin{abstract}
+Engineering placement offices routinely coordinate hiring drives with static eligibility sheets and manual interview timetables. High application volumes encourage recruiters to raise minimum grade thresholds just to shrink interview lists, excluding eligible students who match the technical role. This paper presents a three-tier placement platform that couples campus governance rules with semantic resume scoring, alumni-grounded interview preparation, conflict-free slotting, and synthetic-cohort risk calibration. Candidate screening separates six deterministic policy gates (active backlogs, department and cohort allow-lists, minimum CGPA, blacklist status, and a 1.5x dream-offer upgrade rule) from resume-to-description ranking. Text matching runs locally with quantized all-MiniLM-L6-v2 embeddings over ONNX Runtime and falls back to an empirically calibrated lexical scorer when transformer weights are absent. On a controlled 50-resume by 6-job benchmark (300 pairs), MiniLM reaches 0.734 NDCG@5 and 1.000 MRR, beating catalog keyword overlap (0.501 NDCG@5) and unigram term frequency (0.651), while resisting keyword stuffing (53.62 vs. 80.59 mean score) and recovering paraphrase matches (43.58 vs. 9.35). Replacing an uncalibrated square-root fallback heuristic with leave-one-job-out affine calibration reduces cross-mode MAE against MiniLM from 11.97 to 7.00 points. Across 30 alumni retrieval queries, hybrid entity-plus-MiniLM retrieval keeps 100.0\% explicit Hit@1 while lifting implicit-topic Hit@1 from 46.7\% to 80.0\%. Monte Carlo scheduling tests across 26,233 slots confirm zero candidate double-bookings under full interval-enclosure checks. Finally, 5-fold cross-validation on a 1,500-profile synthetic cohort (10.87\% placed) demonstrates how balanced sample weights (50.16\% F1), in-fold SMOTE (47.93\% F1), and Youden-J threshold tuning (73.07\% recall) address the 31.93\% recall collapse of default thresholding.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Campus placement automation, semantic resume matching, cross-mode calibration, retrieval-augmented coaching, interval scheduling, class imbalance.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Placement cells at Indian engineering colleges face two competing pressures during peak hiring months. Coordinators have to validate student eligibility against department, batch, backlog, and CGPA criteria, enforce campus-wide offer limits, and book non-overlapping interviews when several companies recruit on the same day. Students, in turn, see binary shortlist outcomes with little diagnostic feedback on missing technical skills and scattered access to what past graduates were asked by those employers.
+
+Commercial Applicant Tracking Systems (ATS) solve parts of corporate recruiting, yet fit university placement cells poorly. Standard enterprise ATS tools do not enforce campus offer caps such as the "One-Student-One-Job" rule or conditional upgrade multipliers for higher-compensation drives. Worse, hiring teams facing hundreds of campus applicants often lean on proxy credential screens, a pattern documented in labor-market studies of degree and grade inflation by Fuller and Raman~\cite{fuller2017dismissed,fuller2022emerging}. In India, national employability assessments similarly report wide gaps between university examination scores and practical coding or domain readiness~\cite{wheebox2024isr}. Simply pushing a CGPA cutoff from 7.0 to 8.5 trims shortlist sizes quickly, but discards qualified builders whose practical skills fit the job.
+
+We built and tested a three-tier placement management platform tailored to autonomous engineering campuses. Rather than running machine learning models as standalone scripts, the platform embeds them inside transactional workflows protected by strict timeouts and deterministic fallbacks. When the neural model or external generative API is offline, core job feeds, rule checks, and study diagnostics keep working.
+
+The remainder of this paper details four concrete contributions:
+\begin{enumerate}
+    \item Separating deterministic institutional eligibility gates from semantic resume scoring, alongside a 300-pair competency benchmark comparing catalog keywords, term frequency, sublinear TF-IDF, and quantized ONNX MiniLM, plus leave-one-job-out (LOJO) affine calibration that cuts cross-mode scale error by 41.5\%.
+    \item Evaluating entity-scoped database lookup against TF-IDF, dense MiniLM, and hybrid retrieval over verified alumni interview records across both explicit-company and implicit-topic queries.
+    \item Resolving application-state schema and interval-enclosure bugs in the policy cascade and interview scheduler, verified across 26,233 simulated Day-1 slots with zero double-bookings.
+    \item Running 5-fold stratified cross-validation on a 1,500-profile synthetic cohort to compare linear and tree baselines under SMOTE, class weighting, and inner-CV threshold tuning, explicitly treating the synthetic dataset as a skew-sensitivity testbed rather than empirical hiring proof.
+\end{enumerate}
+
+\section{Related Work}
+\subsection{Resume Matching and Skill Extraction}
+Automated resume screening moved from rigid string rules to statistical vector spaces and then dense neural encoders. Exact keyword rules miss valid candidates who list concrete tools instead of broad role titles and are easy to game by pasting buzzwords. TF-IDF cosine similarity produces continuous rankings, yet independent unigram terms still miss semantic equivalence across frameworks.
+
+Transformer encoders closed much of this gap. Bhatia et al.~\cite{bhatia2019end} cast resume parsing and candidate ranking as BERT sentence-pair classification, trading fast pairwise inference for heavy cross-encoder latency. Reimers and Gurevych~\cite{reimers2019sentence} introduced Siamese Sentence-BERT (SBERT) pooling to project resumes and job descriptions into fixed vectors suited for fast cosine scoring. Domain adaptations soon followed: Lavi et al.~\cite{lavi2021consultantbert} fine-tuned SBERT on recruiter-labeled matches in conSultantBERT, Decorte et al.~\cite{decorte2022jobbert} linked job titles to skill co-occurrence in JobBERT, and Rosenberger et al.~\cite{rosenberger2025careerbert} aligned resumes with standardized ESCO occupations in CareerBERT. For CPU-only university servers lacking GPUs, MiniLM~\cite{wang2020minilm} distills self-attention into compact 6-layer encoders (384 dimensions) that run efficiently under ONNX Runtime.
+
+\subsection{RAG Coaching and Interview Scheduling}
+Ungrounded large language models (LLMs) tend to invent generic prep tips or hallucinate company interview patterns. Lewis et al.~\cite{lewis2020rag} showed that conditioning generation on non-parametric retrieval improves factual grounding without retraining weights. In career training, MockLLM~\cite{sun2024mockllm} modeled multi-agent interviewer-candidate handshakes with reflection memory, while SimInterview~\cite{nguyen2025siminterview} paired LLMs, voice interfaces, and vector stores for multilingual interview practice. Inside a single college cell hosting 40 to 60 active recruiters, verified alumni feedback logs act as a focused local store, though pure entity lookups still struggle when students ask topic-only questions.
+
+Campus interview coordination connects directly to resource-constrained timetabling. Sharma et al.~\cite{sharma2022automated} automated academic application and interview slot assignment via graph coloring and greedy heuristics, while Axenovich and Zheng~\cite{axenovich2022interval} analyzed interval-coloring bounds for collision-free sequential scheduling. Production portals often ship greedy time-stepping loops without formal overlap verification, leaving subtle bugs on enclosing intervals.
+
+\subsection{Placement Prediction, Skew, and Ethics}
+A substantial body of educational data mining work predicts student placement from academic marks, backlogs, projects, and coding scores. Manvitha and Swaroopa~\cite{manvitha2019campus} and Harihar and Bhalke~\cite{harihar2020student} evaluated decision trees, MLP, and logistic classifiers on small departmental logs. Kumar et al.~\cite{kumar2020campus} compared standard learners with AdaBoost and XGBoost under $k$-fold validation, while Shahane~\cite{shahane2022campus} and Divya et al.~\cite{divya2023student} benchmarked Random Forests and Gradient Boosted Decision Trees (GBDT)~\cite{friedman2001greedy}. Many campus cohorts remain skewed toward unplaced or lower-tier classes, where accuracy hides poor minority recall unless SMOTE~\cite{chawla2002smote}, class weights, or threshold calibration are applied. Beyond metrics, Raghavan et al.~\cite{raghavan2020mitigating} and Baker and Hawn~\cite{baker2022algorithmic} warn that automated scoring and risk labels can encode demographic proxies or stigmatize students if deployed without human review.
+
+\section{System Architecture and Core Components}
+\subsection{Three-Tier Topology and Timeout Isolation}
+Fig.~\ref{fig:arch} shows the decoupled three-tier layout. Separating the presentation client, the transactional policy server, and the Python AI service prevents CPU-heavy PDF parsing, neural inference, and LLM token streaming from blocking database reads or application writes.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig1_architecture.png}
+\caption{Three-tier system layout separating transactional policy enforcement from timeout-guarded AI inference and local fallback paths.}
+\label{fig:arch}
+\end{figure}
+
+The web client separates student dashboards (job feed, match diagnostics, streaming coaching chat, and browser-native Web Speech mock interviews) from coordinator consoles (drive management, bulk Excel roster import/export, automated slotting, and risk monitoring). The transactional gateway handles JWT role authentication, bcrypt credential hashing, email notifications, and eight document collections storing users, companies, jobs, applications, batches, branches, alumni feedback, and interview slots, alongside an unschematized alumni knowledge bank. Every call from the gateway to the PDF parser or bulk matcher carries a 2,000 ms abort timeout. If the inference service stalls or stays offline, job feeds fall back to chronological ordering while still evaluating hard eligibility gates locally.
+
+\subsection{Policy Gates, Offer Cascade, and Scheduling}
+Before any AI score runs on a job application, a deterministic evaluator checks six sequential rules: (1) administrative blacklist flag; (2) dream-company upgrade gate, where unplaced students pass while already-placed students may apply only if $\text{CTC}_{\text{new}} \ge 1.5 \times \text{CTC}_{\text{current}}$; (3) minimum CGPA; (4) maximum active backlogs; (5) allowed academic branches; and (6) allowed graduation batches.
+
+When a coordinator marks a candidate placed, an automated cascade updates placement status and compensation, dispatches an alumni-review prompt, and withdraws all pending lower-tier applications whose compensation falls below $1.5 \times \text{CTC}_{\text{placed}}$, deleting their reserved interview slots. In earlier revisions, the application schema omitted the \texttt{withdrawn} state, and the scheduler mutated a constant end-time variable while checking endpoint containment rather than full interval overlap. Both defects were resolved prior to evaluation. The scheduler checks universal half-open interval intersection ($s_{\text{existing}} < e_{\text{cand}} \land e_{\text{existing}} > s_{\text{cand}}$), capturing partial overlaps, exact matches, and enclosing panels without falsely flagging abutting back-to-back slots. Whenever a conflict occurs, the window steps past $\max(e_{\text{cand}}, e_{\text{existing}}) + \Delta_{\text{break}}$.
+
+\subsection{Dual-Mode Matching and Scale Calibration}
+For eligible applicants, embedded resume text $R$ is extracted with PyMuPDF and paired with the concatenated job summary and required skills $J$. When quantized \texttt{all-MiniLM-L6-v2} weights load at startup, token embeddings are mean-pooled and $L_2$-normalized into 384-dimensional unit vectors $\hat{e}_R$ and $\hat{e}_J$:
+\begin{equation}
+S_{\text{ONNX}}(R, J) = \text{clip}\big(100 \cdot (\hat{e}_R \cdot \hat{e}_J),\; 0,\; 100\big)
+\label{eq:onnx}
+\end{equation}
+
+When transformer weights are unavailable, the service switches to a lexical cosine fallback over alphanumeric technical tokens (preserving tokens such as \texttt{c++}, \texttt{node.js}, and \texttt{c\#}). In batch mode, sublinear 1--2-gram TF-IDF is computed across the resume and active job pool. Previously, single-pair fallback used an ad-hoc curve $\min(98, \max(15, 110\sqrt{\sigma}))$, which systematically shifted scores upward relative to (\ref{eq:onnx}) and broke shared thresholds. We replace this constant with an affine calibration over $\sqrt{\sigma}$ fitted via leave-one-job-out regression against MiniLM outputs:
+\begin{equation}
+S_{\text{cal}}(R, J) = \text{clip}\big(\alpha + \beta \sqrt{\sigma(R, J)},\; 0,\; 100\big)
+\label{eq:cal}
+\end{equation}
+yielding $(\alpha, \beta) = (10.11, 56.34)$ for pairwise unigram TF and $(20.91, 69.13)$ for sublinear TF-IDF. Alongside the score, a deterministic 46-skill boundary extractor computes matched skills, missing skills, and exact coverage percentage.
+
+\subsection{Alumni RAG Coaching and Risk Scoring}
+To avoid running a separate vector store for small campus corpora, the coaching middleware scans incoming queries for registered recruiter names, pulls up to three company job records, archived knowledge summaries, and verified senior feedback logs, and injects them with the student's resume into a configurable Gemini Flash model (\texttt{gemini-3.8-flash}, replacing the retired 1.5-flash target) over Server-Sent Events. If no company is named, the legacy path runs a 4-character token regex query over archived questions; if the LLM key is absent or times out, deterministic response templates surface the retrieved questions and skill gaps directly. For predictive monitoring, coordinator risk queries now forward candidate ten-feature vectors in batch directly to the FastAPI GBDT endpoint, reserving a clearly labeled local heuristic only when the Python service is unreachable so dashboard scores remain consistent with trained artifacts.
+
+\section{Experimental Evaluation}
+\subsection{Resume-to-JD Matching and Calibration Benchmark}
+Because real campus resumes contain private student records, we built a controlled, reproducible benchmark of 50 engineering resumes evaluated against 6 campus job descriptions (300 pairs total): Backend Distributed Systems, Full-Stack Web, ML/NLP, Embedded/VLSI, Cloud/SRE, and Enterprise Java. Each resume carries an explicit technical competency vector and an experience-depth factor. Ground-truth relevance labels $\{0, 1, 2, 3\}$ (yielding 239 irrelevant, 18 weak, 20 moderate, and 23 strong pairs) follow fixed competency overlap thresholds independent of any text model. To reflect practical campus recruiting, the corpus includes both synonym-paraphrased experts (e.g., describing "App Router SSR, Zustand stores, and utility CSS" without writing "Frontend" or "TailwindCSS") and keyword-stuffed thin profiles listing target buzzwords atop trivial coursework (capped at relevance 1).
+
+\begin{table}[t]
+\centering
+\caption{Resume-JD Ranking Benchmark (50 Resumes $\times$ 6 JDs = 300 Pairs)}
+\label{tab:matching}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Scorer} & \textbf{NDCG@5} & \textbf{NDCG@10} & \textbf{MRR} & \textbf{Spearman $\rho$} & \textbf{ms/pair} \\
+\midrule
+Keyword Catalog & 0.501 & 0.540 & 0.556 & 0.518 $\pm$ 0.140 & 1.30 \\
+Unigram TF (Raw) & 0.651 & 0.713 & 0.917 & 0.523 $\pm$ 0.123 & \textbf{0.38} \\
+Sublinear TF-IDF & 0.606 & 0.684 & 0.583 & \textbf{0.653} $\pm$ 0.081 & 5.59 \\
+ONNX MiniLM-L6-v2 & \textbf{0.734} & \textbf{0.820} & \textbf{1.000} & 0.619 $\pm$ 0.050 & 180.89 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:matching} and Fig.~\ref{fig:matching} summarize ranking accuracy and adversarial sensitivity. Quantized ONNX MiniLM achieves the highest top-rank precision: 0.734 NDCG@5 (ahead of catalog keywords at 0.501 and unigram TF at 0.651), 0.820 NDCG@10, and 1.000 MRR, placing a relevant ($\text{rel}\ge 2$) candidate first for every job description. Sublinear TF-IDF improves tail correlation (0.653 mean Spearman $\rho$; 0.665 global, 95\% bootstrap CI [0.602, 0.718]) by downweighting boilerplate, yet loses top-5 density (0.606 NDCG@5) when synonym phrasing diverges from exact JD terms. Across all 300 pairs, MiniLM runs at 180.9 ms/pair on CPU, roughly 32x slower than TF-IDF (5.59 ms) but fast enough for async application scoring and under 1.8 s for a 10-job feed via batched embedding caching.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig2_resume_matching.png}
+\caption{(a) Mean ranking metrics across six job descriptions and (b) raw score comparison across direct fits, synonym experts, and keyword-stuffed profiles.}
+\label{fig:matching}
+\end{figure}
+
+Fig.~\ref{fig:matching}(b) exposes why exact keyword counting breaks under realistic applicant behavior. On synonym-paraphrased qualified candidates, catalog keyword coverage collapses to 9.35\% and TF-IDF to 6.98, whereas MiniLM preserves a mean score of 43.58. Conversely, on keyword-stuffed thin profiles, catalog overlap shoots to 80.59\%, ranking buzzword lists nearly 19 points above genuine relevance-3 engineers (61.63\%). MiniLM still assigns moderate similarity (53.62) due to overlapping nouns, yet keeps genuine experts cleanly ahead (63.13 vs. 53.62).
+
+\begin{table}[t]
+\centering
+\caption{Cross-Mode Score Alignment vs. ONNX MiniLM ($\mu = 29.34$, $\sigma = 13.04$)}
+\label{tab:calibration}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Fallback Formulation} & \textbf{Mean} & \textbf{MAE} & \textbf{RMSE} & \textbf{Pearson $r$} & \textbf{$\kappa$ ($T{=}45$)} \\
+\midrule
+Raw Unigram TF ($\times 100$) & 13.33 & 16.36 & 18.82 & 0.659 & 0.253 \\
+Legacy $110\sqrt{\sigma_{\text{TF}}}$ & 37.96 & 11.97 & 14.53 & 0.607 & 0.488 \\
+LOJO-Calibrated TF & 29.20 & 8.99 & 11.25 & 0.511 & 0.394 \\
+LOJO-Calibrated TF-IDF & \textbf{29.32} & \textbf{7.00} & \textbf{8.70} & \textbf{0.745} & \textbf{0.583} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:calibration} and Fig.~\ref{fig:cal_rag}(a) evaluate cross-mode score alignment under leave-one-job-out cross-validation. Uncalibrated TF scores average 13.33 against MiniLM's 29.34 (MAE 16.36). The legacy $110\sqrt{\sigma}$ formula overshoots to 37.96 (MAE 11.97, $\kappa = 0.488$ at threshold 45). Fitting (\ref{eq:cal}) out-of-fold on sublinear TF-IDF aligns the scale center (29.32), cuts MAE by 41.5\% to 7.00 points, lowers RMSE to 8.70, lifts linear correlation to $r = 0.745$, and raises binary threshold agreement at $T=45$ from 83.7\% ($\kappa=0.488$) to 92.7\% ($\kappa=0.583$). Even after calibration, a residual 7-point MAE remains; coordinators should still shortlist by per-drive rank or percentile rather than hard cross-mode cutoffs.
+
+\subsection{Alumni Knowledge Retrieval (RAG) Evaluation}
+We evaluated retrieval accuracy over the system's seeded alumni corpus (10 structured review logs across 7 campus recruiters: Google, FitTech, BMW, Fidelity Investments, Cisco, Akamai, and Schneider Electric) using 30 realistic queries: 15 explicitly naming a target recruiter and 15 phrasing technical domains without company names (e.g., "automotive vehicle bus telemetry" or "edge DDoS mitigation and TLS handshakes").
+
+\begin{table}[t]
+\centering
+\caption{Alumni RAG Retrieval Across 30 Queries (15 Explicit / 15 Implicit)}
+\label{tab:rag}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Retriever} & \textbf{Exp. H@1} & \textbf{Imp. H@1} & \textbf{Imp. H@3} & \textbf{MRR} & \textbf{ms/q} \\
+\midrule
+Entity + Regex (DB) & \textbf{100.0\%} & 46.7\% & 60.0\% & 0.767 & \textbf{0.77} \\
+Sublinear TF-IDF & 93.3\% & 73.3\% & \textbf{100.0\%} & 0.900 & 3.83 \\
+Dense MiniLM & 93.3\% & \textbf{80.0\%} & 93.3\% & 0.894 & 35.37 \\
+Hybrid Entity+MiniLM & \textbf{100.0\%} & \textbf{80.0\%} & 93.3\% & \textbf{0.928} & 35.59 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As shown in Table~\ref{tab:rag} and Fig.~\ref{fig:cal_rag}(b), entity-scoped MongoDB matching is exact (100.0\% Hit@1, 0.77 ms) whenever the student names a recruiter, because company-specific document scoping avoids cross-employer bleed. On implicit topic queries, however, insertion-ordered 4-character regex filtering drops to 46.7\% Hit@1 and 60.0\% Hit@3. Pairing entity scoping on named recruiters with dense MiniLM fallback on ungrounded queries lifts overall MRR to 0.928 (90.0\% Hit@1, 96.7\% Hit@3) in 35.6 ms, confirming that lightweight in-memory dense re-ranking removes the lexical retrieval bottleneck for small placement archives without requiring a dedicated vector database.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_calibration_rag.png}
+\caption{(a) Cross-mode score error and $\kappa$ agreement under LOJO calibration and (b) explicit vs. implicit alumni RAG retrieval performance.}
+\label{fig:cal_rag}
+\end{figure}
+
+\subsection{Policy Gate and Multi-Drive Scheduler Verification}
+Unit tests against the policy evaluator confirmed all six gates plus boundary compliance on the $1.5\times$ dream-offer threshold (a student placed at 8.0 LPA passes for 12.0 LPA and is blocked at 11.9 LPA). To test the updated interval scheduler under Day-1 concurrency, we ran 150 Monte Carlo simulations (30 trials across 5 drive/overlap configurations) mixing 20, 30, 45, and 60-minute drive durations across 3 to 6 concurrent companies and 25 to 60 shortlisted candidates per drive.
+
+\begin{table}[t]
+\centering
+\caption{Multi-Drive Interview Scheduler Simulation (30 Trials per Setting)}
+\label{tab:scheduler}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Config ($K{\times}M$, $p$)} & \textbf{Slots} & \textbf{Fixed Coll.} & \textbf{Legacy Fail} & \textbf{Shifts/Run} & \textbf{ms/Run} \\
+\midrule
+$3{\times}25$, $p=0.15$ & 2,231 & \textbf{0} (0.00\%) & 13 (0.58\%) & 0.43 & 0.68 \\
+$3{\times}25$, $p=0.35$ & 2,165 & \textbf{0} (0.00\%) & 39 (1.80\%) & 1.37 & 0.43 \\
+$5{\times}40$, $p=0.25$ & 5,876 & \textbf{0} (0.00\%) & 45 (0.77\%) & 1.53 & 0.83 \\
+$5{\times}40$, $p=0.45$ & 5,562 & \textbf{0} (0.00\%) & 98 (1.76\%) & 3.33 & 0.81 \\
+$6{\times}60$, $p=0.30$ & 10,399 & \textbf{0} (0.00\%) & 85 (0.82\%) & 2.90 & 1.35 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across all 26,233 generated slots (Table~\ref{tab:scheduler}), the fixed half-open overlap check recorded zero double-bookings (0.00\%) in 0.43 to 1.35 ms per multi-drive run. By contrast, simulating the pre-fix logic produced 280 failures (270 constant-reassignment crashes and 10 silent overlaps caused by missed full-interval enclosures), demonstrating why formal interval invariants matter even in simple greedy schedulers.
+
+\subsection{Synthetic Cohort Placement Risk Pipeline and Skew Mitigation}
+Under India's Digital Personal Data Protection (DPDP) rules, real student transcripts could not be exported for training. We therefore evaluate the early-warning risk component on our 1,500-profile synthetic cohort (CSE 42.5\%, ISE 33.2\%, ECE 24.3%; CGPA mean 7.659, std 0.860) strictly as an operational pipeline and imbalance-sensitivity benchmark. Because synthetic labels are drawn from a latent logistic function of those ten features, we explicitly avoid treating model feature importances as real-world hiring findings. Only 163 profiles (10.87\%) carry positive placement labels against 1,337 unplaced records (89.13%).
+
+\begin{table}[t]
+\centering
+\caption{5-Fold Stratified CV on Synthetic Cohort ($N{=}1{,}500$, 10.87\% Positive; Mean $\pm$ 95\% CI)}
+\label{tab:ml_cv}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model / Strategy} & \textbf{Acc. (\%)} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Rec. (\%)} & \textbf{F1 (\%)} \\
+\midrule
+LogReg (Default) & 91.5 $\pm$ 1.4 & \textbf{0.892} $\pm$ .051 & \textbf{0.596} $\pm$ .115 & 38.6 $\pm$ 7.7 & 49.5 $\pm$ 7.8 \\
+LogReg (Balanced) & 79.7 $\pm$ 4.4 & 0.889 $\pm$ .051 & 0.593 $\pm$ .114 & \textbf{80.3} $\pm$ 11.1 & 46.5 $\pm$ 8.5 \\
+RF (Default) & 90.9 $\pm$ 1.0 & 0.873 $\pm$ .063 & 0.559 $\pm$ .108 & 30.7 $\pm$ 10.3 & 41.7 $\pm$ 10.1 \\
+\midrule
+GBDT ($t{=}0.50$) & 89.8 $\pm$ 2.1 & 0.861 $\pm$ .069 & 0.501 $\pm$ .129 & 31.9 $\pm$ 11.4 & 40.2 $\pm$ 11.5 \\
+GBDT + Weights & 87.2 $\pm$ 4.7 & 0.858 $\pm$ .070 & 0.492 $\pm$ .103 & 57.7 $\pm$ 10.3 & \textbf{50.2} $\pm$ 13.9 \\
+GBDT + SMOTE & 89.2 $\pm$ 1.5 & 0.863 $\pm$ .056 & 0.530 $\pm$ .077 & 46.1 $\pm$ 10.5 & 47.9 $\pm$ 6.1 \\
+GBDT (Tuned F1) & 85.6 $\pm$ 4.7 & 0.861 $\pm$ .069 & 0.501 $\pm$ .129 & 55.3 $\pm$ 15.0 & 45.7 $\pm$ 8.6 \\
+GBDT (Youden-J) & 83.1 $\pm$ 3.2 & 0.861 $\pm$ .069 & 0.501 $\pm$ .129 & 73.1 $\pm$ 10.6 & 48.5 $\pm$ 7.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ml_cv} and Fig.~\ref{fig:imbalance} show 5-fold stratified cross-validation results with 95\% $t$-intervals across folds (SMOTE and inner-CV thresholds were fit solely inside each training fold to prevent leakage). Two clear observations stand out. First, Logistic Regression leads on ranking discrimination (0.892 ROC-AUC, OOF 95\% bootstrap CI [0.865, 0.913]; 0.596 PR-AUC), slightly ahead of Random Forest (0.873) and GBDT (0.861, OOF CI [0.820, 0.885]), which reflects the underlying linear-logit generator. Second, raw accuracy misleads severely under 10.87\% positive prevalence: a trivial all-negative classifier reaches 89.13\% accuracy, nearly matching default GBDT (89.80\%) while missing 68.1\% of positives (31.93\% recall).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_imbalance_cv.png}
+\caption{5-fold stratified CV comparison across baseline classifiers and GBDT imbalance strategies on the 1,500-profile synthetic cohort.}
+\label{fig:imbalance}
+\end{figure}
+
+Every imbalance intervention recovers substantial minority recall without harming underlying discrimination. In-fold SMOTE raises GBDT PR-AUC to 0.530, boosts recall to 46.10\%, and nearly halves the F1 confidence interval width (47.93\% $\pm$ 6.12\% vs. 40.17\% $\pm$ 11.54\%). Sample-weighted loss raises F1 highest among tree variants (50.16\% $\pm$ 13.89%, 57.65\% recall). Inner-CV Youden's $J$ threshold calibration (mean $t = 0.084$) lifts GBDT recall to 73.07\% (+41.1 points) at 83.07\% accuracy, while balanced Logistic Regression reaches 80.34\% recall. For early-warning dashboards intended to catch vulnerable candidates early, probability calibration and recall-oriented thresholds matter far more than headline accuracy.
+
+\section{Ethical Considerations and Limitations}
+Automating parts of campus screening introduces real fairness and privacy risks~\cite{raghavan2020mitigating,baker2022algorithmic}. Pre-trained sentence encoders such as MiniLM inherit biases from web text and remain sensitive to resume formatting, phrasing conventions, and uneven access to polished templates; in our corpus, even MiniLM scored keyword-stuffed text at 53.62 while scoring genuine synonym-heavy profiles at 43.58. Match scores must therefore serve as advisory ranking signals for student self-diagnosis and coordinator review rather than automated rejection gates.
+
+Predictive risk labels ("High Risk") carry an equal risk of stigmatization or self-fulfilling discouragement if shown naively. Placement teams should frame low probability tiers strictly as triggers for voluntary mock-interview coaching and foundational workshops, accompanied by human-readable factor explanations and coordinator oversight, never as grounds to restrict drive access. On data governance, student resumes and marks fall under India's DPDP framework; deployments must enforce explicit student consent, retain PDF parsing and ONNX inference locally on campus servers, and strip identifying headers before forwarding text to external LLM APIs.
+
+Three technical limitations remain for future field deployment. First, our 50-resume benchmark and 1,500-record risk dataset are curated and synthetic; external validation against anonymized historical placement logs and recruiter shortlists is still needed once institutional IRB approval is secured. Second, our scheduler assumes one sequential interviewer panel per job drive and should be extended to multi-panel parallel queues. Third, automated load testing under concurrent peak login spikes remains unmeasured.
+
+\section{Conclusion}
+Integrating institutional placement policies directly with semantic matching, alumni-grounded coaching, and calibrated risk analytics eliminates the disconnect between student preparation tools and campus rules. On a 300-pair controlled benchmark, quantized ONNX MiniLM lifts top-5 resume ranking over catalog keyword matching (0.734 vs. 0.501 NDCG@5) while preventing buzzword-stuffed resumes from outranking genuine specialists. Leave-one-job-out affine calibration cuts lexical fallback scale error against MiniLM by 41.5\% (from 11.97 to 7.00 MAE). In coaching retrieval, combining explicit entity matching with dense MiniLM fallback increases implicit-query Hit@1 from 46.7\% to 80.0\% without hurting explicit company accuracy. Correcting half-open interval overlap checks eliminates double-bookings across 26,233 simulated interview slots in under 1.4 ms per multi-drive run. Finally, 5-fold cross-validation on a skewed synthetic cohort confirms that balanced sample weights, SMOTE, and threshold tuning recover up to +41.1 points of minority recall obscured by raw accuracy metrics. Future work will benchmark ranking orderings against anonymized recruiter shortlists during a live campus hiring cycle.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
