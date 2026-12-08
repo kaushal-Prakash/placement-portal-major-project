@@ -6,7 +6,7 @@ const applicationSchema = new mongoose.Schema({
   matchScore: { type: Number, default: null },
   status: { 
     type: String, 
-    enum: ['applied', 'shortlisted', 'interviewing', 'placed', 'rejected'], 
+    enum: ['applied', 'shortlisted', 'interviewing', 'placed', 'rejected', 'withdrawn'], 
     default: 'applied',
     lowercase: true
   },

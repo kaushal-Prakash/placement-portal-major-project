@@ -152,15 +152,15 @@ router.get('/past-trends', protect, adminOnly, async (req, res) => {
 
 /**
  * @route GET /api/analytics/predictive
- * @desc Get ML-driven predictive placement probabilities for students
+ * @desc Get ML-driven predictive placement probabilities for students via FastAPI GBDT service
  * @access Private/Admin
  */
 router.get('/predictive', protect, adminOnly, async (req, res) => {
   try {
     const students = await User.find({ role: 'student', isPlaced: false }).populate('batch branch');
     const applications = await Application.find();
-    
-    const predictions = students.map(student => {
+
+    const candidateRecords = students.map(student => {
       const studentApps = applications.filter(app => app.user.toString() === student._id.toString() && app.matchScore);
       let avgMatch = 0;
       if (studentApps.length > 0) {
@@ -169,7 +169,6 @@ router.get('/predictive', protect, adminOnly, async (req, res) => {
         avgMatch = student.cgpa ? Math.min(95, Math.round(student.cgpa * 9.5)) : 60;
       }
 
-      // Feature vectors
       const cgpa = student.cgpa || 7.0;
       const activeBacklogs = student.activeBacklogs || 0;
       const historyBacklogs = student.historyOfBacklogs || activeBacklogs;
@@ -178,11 +177,81 @@ router.get('/predictive', protect, adminOnly, async (req, res) => {
       const skillsCount = student.skills?.length || 4;
       const dsaEstimated = Math.min(96, Math.max(20, Math.round((cgpa - 5.0) * 15 + skillsCount * 2)));
 
-      // ML Formula derived from NIE Mysore trained GradientBoosting model
-      // Weights: DSA (37%), Skill Match (19.5%), CGPA (12.6%), Backlogs Penalty (-15% per backlog)
-      let logit = -4.2 
-        + 0.78 * (cgpa - 6.0) 
-        + 0.042 * (dsaEstimated - 50) 
+      return {
+        student,
+        applicationsCount: studentApps.length,
+        avgMatch,
+        featureVector: {
+          cgpa,
+          tenth_pct: tenthPct,
+          twelfth_pct: twelfthPct,
+          active_backlogs: activeBacklogs,
+          history_backlogs: historyBacklogs,
+          dsa_score: dsaEstimated,
+          skill_match: avgMatch,
+          soft_skills: 70.0,
+          internships: student.internships || 0,
+          projects: student.projects || 2
+        }
+      };
+    });
+
+    let fastApiPredictions = null;
+    if (candidateRecords.length > 0) {
+      const aiUrl = process.env.AI_SERVICE_URL || 'http://localhost:8000';
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      try {
+        const aiRes = await fetch(`${aiUrl}/api/ml/predict-placement-batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ candidates: candidateRecords.map(r => r.featureVector) }),
+          signal: controller.signal
+        });
+        if (aiRes.ok) {
+          const data = await aiRes.json();
+          if (Array.isArray(data.predictions) && data.predictions.length === candidateRecords.length) {
+            fastApiPredictions = data.predictions;
+          }
+        }
+      } catch (err) {
+        console.warn('[Predictive Analytics] FastAPI GBDT service unavailable, using degraded local fallback:', err.message);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    const predictions = candidateRecords.map((rec, idx) => {
+      const { student, applicationsCount, avgMatch, featureVector } = rec;
+      const { cgpa, tenth_pct: tenthPct, twelfth_pct: twelfthPct, active_backlogs: activeBacklogs, history_backlogs: historyBacklogs, dsa_score: dsaEstimated } = featureVector;
+
+      if (fastApiPredictions) {
+        const mlOut = fastApiPredictions[idx];
+        return {
+          _id: student._id,
+          name: student.name,
+          usn: student.usn,
+          cgpa,
+          tenthMarks: tenthPct,
+          twelfthMarks: twelfthPct,
+          activeBacklogs,
+          historyOfBacklogs: historyBacklogs,
+          branch: student.branch?.code || 'N/A',
+          batch: student.batch?.year || 'N/A',
+          applicationsCount,
+          avgMatchScore: Math.round(avgMatch),
+          placementProbability: mlOut.placement_probability,
+          riskLevel: mlOut.risk_level,
+          modelEngine: mlOut.model || 'GradientBoostingClassifier (FastAPI)',
+          positiveFactors: mlOut.positive_factors,
+          riskFactors: mlOut.risk_factors
+        };
+      }
+
+      // Degraded local fallback when Python AI microservice is offline
+      let logit = -4.2
+        + 0.78 * (cgpa - 6.0)
+        + 0.042 * (dsaEstimated - 50)
         + 0.032 * (avgMatch - 50)
         + 0.02 * (tenthPct - 80)
         - 1.55 * activeBacklogs
@@ -218,11 +287,11 @@ router.get('/predictive', protect, adminOnly, async (req, res) => {
         historyOfBacklogs: historyBacklogs,
         branch: student.branch?.code || 'N/A',
         batch: student.batch?.year || 'N/A',
-        applicationsCount: studentApps.length,
+        applicationsCount,
         avgMatchScore: Math.round(avgMatch),
         placementProbability,
         riskLevel,
-        modelEngine: "GradientBoostingClassifier (NIE Mysore Trained)",
+        modelEngine: "Local Logistic Fallback (AI Service Offline)",
         positiveFactors,
         riskFactors
       };

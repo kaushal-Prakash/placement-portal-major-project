@@ -129,12 +129,11 @@ def calculate_similarity_score(text1: str, text2: str) -> float:
         except Exception:
             pass
 
-    # High-accuracy TF-IDF cosine similarity fallback
+    # LOJO-calibrated lexical TF cosine fallback (aligned to ONNX score scale)
     v1 = tfidf_vectorize(text1)
     v2 = tfidf_vectorize(text2)
     raw_sim = tfidf_cosine_similarity(v1, v2)
-    # Calibrate NLP curve for resume vs JD overlap
-    calibrated = min(98.0, max(15.0, math.sqrt(raw_sim) * 110.0))
+    calibrated = min(100.0, max(0.0, 10.11 + 56.34 * math.sqrt(raw_sim)))
     return round(calibrated, 2)
 
 # Common technical skill tokens for skill-gap detection
@@ -190,13 +189,39 @@ class BulkMatchRequest(BaseModel):
 @app.post("/api/bulk-match")
 def calculate_bulk_match(request: BulkMatchRequest):
     try:
-        scores = [
-            calculate_similarity_score(request.resume_text, jd)
-            for jd in request.job_descriptions
-        ]
+        if session and tokenizer:
+            scores = [
+                calculate_similarity_score(request.resume_text, jd)
+                for jd in request.job_descriptions
+            ]
+            engine = "ONNX all-MiniLM-L6-v2"
+        else:
+            # Compute corpus-IDF TF-IDF across the job batch when ONNX is unavailable
+            try:
+                from sklearn.feature_extraction.text import TfidfVectorizer
+                docs = [request.resume_text] + request.job_descriptions
+                vec = TfidfVectorizer(
+                    sublinear_tf=True,
+                    stop_words="english",
+                    token_pattern=r"\b[a-zA-Z0-9_+#.]+\b",
+                    ngram_range=(1, 2),
+                )
+                mat = vec.fit_transform(docs)
+                sims = (mat[0] @ mat[1:].T).toarray()[0]
+                scores = [
+                    round(min(100.0, max(0.0, 20.91 + 69.13 * math.sqrt(max(0.0, float(s))))), 2)
+                    for s in sims
+                ]
+                engine = "Calibrated Sublinear TF-IDF Fallback"
+            except Exception:
+                scores = [
+                    calculate_similarity_score(request.resume_text, jd)
+                    for jd in request.job_descriptions
+                ]
+                engine = "Calibrated TF Cosine Fallback"
         return {
             "match_scores": scores,
-            "engine": "ONNX all-MiniLM-L6-v2" if session is not None else "TF-IDF Cosine Similarity"
+            "engine": engine
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -277,6 +302,12 @@ def get_gemini_api_key():
             pass
     return None
 
+def get_gemini_llm(api_key: str):
+    """Instantiate configured active Gemini Flash chat model."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+    return ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key)
+
 class MockInterviewRequest(BaseModel):
     resume_text: str
     job_description: str
@@ -289,10 +320,9 @@ async def mock_interview(request: MockInterviewRequest):
     api_key = get_gemini_api_key()
     if api_key:
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
             from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-            llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", google_api_key=api_key)
+            llm = get_gemini_llm(api_key)
             system_prompt = f"""You are a technical interviewer for this role:
 {request.job_description}
 
@@ -397,10 +427,9 @@ Guidelines:
             api_key = get_gemini_api_key()
             if api_key:
                 try:
-                    from langchain_google_genai import ChatGoogleGenerativeAI
                     from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-                    llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", google_api_key=api_key)
+                    llm = get_gemini_llm(api_key)
                     messages = [SystemMessage(content=system_prompt)]
                     for msg in request.chat_history:
                         if msg.get("role") == "user":
@@ -433,10 +462,9 @@ Guidelines:
     api_key = get_gemini_api_key()
     if api_key:
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
             from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-            llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", google_api_key=api_key)
+            llm = get_gemini_llm(api_key)
             messages = [SystemMessage(content=system_prompt)]
             for msg in request.chat_history:
                 if msg.get("role") == "user":
@@ -486,28 +514,13 @@ class MLPlacementRequest(BaseModel):
 def get_ml_model_info():
     if not ml_model_meta:
         return {
-            "status": "ready",
+            "status": "unavailable",
             "model_type": "GradientBoostingClassifier (Ensemble)",
-            "college": "The National Institute of Engineering (NIE), Mysore",
-            "training_samples": 1500,
-            "metrics": {"accuracy": 88.7, "roc_auc": 0.83, "precision": 85.0, "recall": 82.0},
-            "feature_importances": {
-                "dsa_score": 37.1,
-                "skill_match": 19.5,
-                "cgpa": 12.6,
-                "soft_skills": 9.5,
-                "twelfth_pct": 5.9,
-                "tenth_pct": 5.0,
-                "active_backlogs": 4.6,
-                "internships": 2.8,
-                "projects": 1.7,
-                "history_backlogs": 1.4
-            }
+            "detail": "Model metadata file not loaded."
         }
     return ml_model_meta
 
-@app.post("/api/ml/predict-placement")
-def predict_placement_ml(req: MLPlacementRequest):
+def _score_single_candidate(req: MLPlacementRequest) -> dict:
     positive_factors = []
     risk_factors = []
     
@@ -539,11 +552,13 @@ def predict_placement_ml(req: MLPlacementRequest):
             req.internships, req.projects
         ]])
         prob = float(ml_placement_model.predict_proba(features)[0][1]) * 100.0
+        model_label = "GradientBoostingClassifier (FastAPI)"
     else:
         # Fallback calibrated formula
         base = (req.cgpa - 5.0) * 12.0 + (req.dsa_score * 0.4) + (req.skill_match * 0.25)
         penalty = req.active_backlogs * 30.0 + req.history_backlogs * 5.0
         prob = max(5.0, min(98.0, base - penalty + (req.internships * 8.0)))
+        model_label = "Fallback Heuristic (Model Unloaded)"
         
     placement_prob = int(round(prob))
     if placement_prob < 40:
@@ -559,11 +574,22 @@ def predict_placement_ml(req: MLPlacementRequest):
     return {
         "placement_probability": placement_prob,
         "risk_level": risk_level,
-        "model": "GradientBoostingClassifier (NIE Mysore Trained)",
+        "model": model_label,
         "positive_factors": positive_factors,
         "risk_factors": risk_factors,
         "suggested_action": suggested_action
     }
+
+@app.post("/api/ml/predict-placement")
+def predict_placement_ml(req: MLPlacementRequest):
+    return _score_single_candidate(req)
+
+class MLBatchPlacementRequest(BaseModel):
+    candidates: list[MLPlacementRequest]
+
+@app.post("/api/ml/predict-placement-batch")
+def predict_placement_ml_batch(batch: MLBatchPlacementRequest):
+    return {"predictions": [_score_single_candidate(c) for c in batch.candidates]}
 
 if __name__ == "__main__":
     import uvicorn

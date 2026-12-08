@@ -82,12 +82,13 @@ router.post('/:jobId', protect, async (req, res) => {
       const resumeText = parseData.parsed_text;
 
       // Get Match Score using FastAPI
+      const requiredList = job.requirements || job.requiredSkills || [];
       const matchReq = await fetch('http://localhost:8000/api/match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resume_text: resumeText,
-          job_description: job.description + ' ' + job.requiredSkills.join(' ')
+          job_description: `${job.description || ''} ${requiredList.join(' ')}`.trim()
         })
       });
 
